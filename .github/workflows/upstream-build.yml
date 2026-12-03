@@ -1,0 +1,892 @@
+name: 上游镜像构建
+
+# 定时或手动从 Sunrise-codes/Lazer 拉取源码，用上游自己的 ci/ 打包脚本
+# 构建 Windows / macOS / Linux / Android 产物，发布到本仓库 Releases，
+# 并把构建记录提交回本仓库（builds/latest.json、builds/history.jsonl）。
+#
+# 设计取舍：
+# - 二进制产物放 Release，不 commit 进 git（避免仓库膨胀、100MB 单文件限制）。
+# - 构建记录放 git，方便追溯“上次编译的是哪个上游 commit”。
+# - 上游源码不落到本仓库，每次构建时临时 checkout。
+
+on:
+  schedule:
+    # GitHub 的 cron 使用 UTC。每 6 小时检查一次上游，有变化才构建。
+    # 0/6/12/18 UTC = 北京时间 08:00 / 14:00 / 20:00 / 次日 02:00。
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 上游分支 / 标签 / Commit SHA（留空使用 nextgen）
+        type: string
+        default: ''
+      force:
+        description: 上游提交没有变化时也强制重新构建
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-mirror-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Sunrise-codes/Lazer
+  UPSTREAM_REF: nextgen
+  # 兜底值；正常情况下 resolve job 会从上游 build.yml 动态读取。
+  FLUTTER_VERSION: '3.47.0'
+  FLUTTER_REVISION: '4cf24164269a5ebf0c16a028a00727d0e77bbb05'
+  # 缺原生音频引擎时让构建失败，而不是悄悄退化成纯 Dart 播放。
+  LAZER_AUDIO_REQUIRE_ENGINE: 'ON'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. 解析上游：HEAD commit、pubspec 版本、Flutter 版本、是否跳过
+  # ---------------------------------------------------------------------------
+  resolve:
+    name: 解析上游版本
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      skip: ${{ steps.resolve.outputs.skip }}
+      flutter_version: ${{ steps.resolve.outputs.flutter_version }}
+      flutter_revision: ${{ steps.resolve.outputs.flutter_revision }}
+    steps:
+      - id: resolve
+        name: 读取上游 HEAD、版本与工具链
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          ref="${{ inputs.ref }}"
+          if [ -z "$ref" ]; then
+            ref="$UPSTREAM_REF"
+          fi
+
+          sha="$(gh api "repos/$UPSTREAM_REPO/commits/$ref" --jq .sha)"
+          short_sha="${sha:0:7}"
+
+          pubspec="$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/$sha/pubspec.yaml")"
+          # 只取三段数字：iOS 的 --build-name 要求 x.y.z；beta 之类的后缀由 SHA 区分。
+          version="$(printf '%s\n' "$pubspec" \
+            | sed -n 's/^version: *\([0-9][0-9.]*\).*/\1/p' \
+            | head -n1)"
+          test -n "$version"
+
+          # 跟随上游 build.yml 里固定的 Flutter 版本，避免手动同步。
+          upstream_workflow="$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/$sha/.github/workflows/build.yml")"
+          flutter_version="$(printf '%s\n' "$upstream_workflow" \
+            | sed -n "s/^  FLUTTER_VERSION: *'\([^']*\)'.*/\1/p" | head -n1)"
+          flutter_revision="$(printf '%s\n' "$upstream_workflow" \
+            | sed -n "s/^  FLUTTER_REVISION: *'\([^']*\)'.*/\1/p" | head -n1)"
+          flutter_version="${flutter_version:-$FLUTTER_VERSION}"
+          flutter_revision="${flutter_revision:-$FLUTTER_REVISION}"
+
+          # 发布标识 = 上游版本号 + Commit SHA。每次成功构建对应唯一 tag，
+          # 天然不会覆盖上一次成功发布；force 重建同一 commit 时才覆盖同一 tag。
+          tag="upstream-$version-$short_sha"
+
+          # 去重：这个 tag 存在说明该 commit 已经完整构建并发布过。
+          # 失败或部分成功的构建不会创建 Release，所以下次会自然重试。
+          skip=false
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+             && [ "${{ inputs.force }}" != "true" ]; then
+            skip=true
+          fi
+
+          {
+            echo "sha=$sha"
+            echo "short_sha=$short_sha"
+            echo "ref=$ref"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "skip=$skip"
+            echo "flutter_version=$flutter_version"
+            echo "flutter_revision=$flutter_revision"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 上游解析结果"
+            echo ""
+            echo "- 仓库：\`$UPSTREAM_REPO\`"
+            echo "- 引用：\`$ref\`"
+            echo "- 提交：[\`$short_sha\`](https://github.com/$UPSTREAM_REPO/commit/$sha)"
+            echo "- 版本：\`$version\`"
+            echo "- Flutter：\`$flutter_version\`"
+            echo "- 目标平台：Windows x86_64 / macOS aarch64 / iOS aarch64 / Linux x86_64 · aarch64 / Android universal"
+            echo "- Release 标签：\`$tag\`"
+            echo "- 跳过构建：\`$skip\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 2. Windows x86_64
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows x86_64
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: 拉取上游源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 检出本仓库（获取安装程序脚本）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .ci-tools
+          persist-credentials: false
+
+      - name: 配置 FFmpeg 安装前缀
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value "LAZER_FFMPEG_ROOT=$env:RUNNER_TEMP\lazer-ffmpeg"
+
+      - name: 恢复 FFmpeg SDK 缓存
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lazer-ffmpeg
+          key: windows-x86_64-ffmpeg-${{ hashFiles('native/lazer-audio/tools/build_dsd_ffmpeg.sh') }}
+
+      - name: 初始化 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+
+      - name: 安装 MSYS2 工具链
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: MSYS
+          release: false
+          update: false
+          path-type: inherit
+          install: make nasm diffutils git perl
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ needs.resolve.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - run: flutter config --enable-windows-desktop
+      - run: flutter pub get --enforce-lockfile
+      - run: dart tool/patch_lua_dardo_plus.dart
+
+      - name: 构建 DSD 版 LGPL FFmpeg
+        shell: msys2 {0}
+        env:
+          FFMPEG_BUILD_JOBS: '4'
+        run: |
+          set -euo pipefail
+          command -v cl.exe
+          prefix="$(cygpath -u "$LAZER_FFMPEG_ROOT")"
+          if [[ -f "$prefix/include/libavformat/avformat.h" ]] &&
+             compgen -G "$prefix/bin/avcodec-*.dll" > /dev/null &&
+             [[ -f "$prefix/share/lazer-ffmpeg/BUILDINFO.txt" ]]; then
+            echo 'Using the restored Windows FFmpeg SDK cache.'
+          else
+            rm -rf -- "$prefix"
+            bash ./native/lazer-audio/tools/build_dsd_ffmpeg.sh "$prefix"
+          fi
+
+      - name: 构建 Windows Release
+        run: >-
+          flutter build windows --release --no-pub
+          --dart-define=LAZER_COMMIT=${{ needs.resolve.outputs.sha }}
+          --dart-define=LAZER_VERSION=${{ needs.resolve.outputs.version }}
+
+      - name: 打包 EXE、DLL、资源与 VC 运行库
+        shell: pwsh
+        run: ./ci/package-windows.ps1
+
+      - name: 安装 Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: 生成 Windows 安装程序
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) { throw '找不到 ISCC.exe' }
+          Copy-Item -LiteralPath '.ci-tools\packaging\windows\Lazer.iss' -Destination '.\Lazer.iss' -Force
+          $release = (Resolve-Path 'build\windows\x64\runner\Release').Path
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc "/DVersion=${{ needs.resolve.outputs.version }}" "/DSourceDir=$release" '/Odist' '.\Lazer.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 编译失败' }
+          Get-ChildItem -LiteralPath dist | Format-Table Name, Length
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Lazer-Windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3. macOS aarch64
+  # ---------------------------------------------------------------------------
+  macos:
+    name: macOS aarch64
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      # ad-hoc 签名，不需要 Apple 账号、证书或描述文件。
+      FLUTTER_XCODE_CODE_SIGN_IDENTITY: '-'
+      FLUTTER_XCODE_CODE_SIGN_STYLE: Manual
+      FLUTTER_XCODE_DEVELOPMENT_TEAM: ''
+      FLUTTER_XCODE_ARCHS: arm64
+    steps:
+      - name: 拉取上游源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ needs.resolve.outputs.flutter_version }}
+          channel: stable
+          cache: true
+          architecture: arm64
+
+      - run: xcodebuild -version
+      - run: flutter config --enable-macos-desktop
+      - run: flutter pub get --enforce-lockfile
+      - run: dart tool/patch_lua_dardo_plus.dart
+
+      - name: 安装原生构建工具
+        run: brew install cmake ninja nasm pkgconf
+
+      - name: 构建 DSD 版 LGPL FFmpeg 与原生音频
+        env:
+          FFMPEG_BUILD_JOBS: '4'
+        run: |
+          set -euo pipefail
+          ffmpeg_root="$RUNNER_TEMP/lazer-ffmpeg"
+          bash ./native/lazer-audio/tools/build_dsd_ffmpeg.sh "$ffmpeg_root"
+          dart run tool/build_native_audio.dart --ffmpeg-root "$ffmpeg_root"
+
+      - name: 构建 macOS Release
+        run: >-
+          flutter build macos --release --no-pub
+          --dart-define=LAZER_COMMIT=${{ needs.resolve.outputs.sha }}
+          --dart-define=LAZER_VERSION=${{ needs.resolve.outputs.version }}
+
+      - name: 注入原生音频并 ad-hoc 签名
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/macos/Build/Products/Release/lazer_nextgen.app
+          test -d "$app"
+          runtime="$app/Contents/MacOS"
+          cp build/native-audio/*.dylib "$runtime/"
+          lipo "$app/Contents/MacOS/lazer_nextgen" -verify_arch arm64
+          for library in "$runtime"/*.dylib; do
+            lipo "$library" -verify_arch arm64
+          done
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          test -f "$runtime/liblazer-audio.dylib"
+          test -f "$runtime/liblazer-audio-bridge.dylib"
+          for component in avcodec avformat avutil swresample; do
+            compgen -G "$runtime/lib${component}*.dylib" > /dev/null \
+              || { echo "::error::the app has no $component runtime library"; exit 1; }
+          done
+          python3 ci/verify-package-contents.py "$app"
+
+      - name: 打包 ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/macos/Build/Products/Release/lazer_nextgen.app \
+            dist/Lazer-macOS-aarch64.zip
+          (cd dist && shasum -a 256 Lazer-macOS-aarch64.zip > Lazer-macOS-aarch64.zip.sha256)
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Lazer-macOS-aarch64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 4. iOS 未签名 IPA（arm64）
+  # ---------------------------------------------------------------------------
+  ios:
+    name: iOS aarch64 (unsigned IPA)
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: 拉取上游源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ needs.resolve.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - run: xcodebuild -version
+      - run: flutter pub get --enforce-lockfile
+      - run: dart tool/patch_lua_dardo_plus.dart
+
+      - name: 构建未签名 iOS App
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_name="${{ needs.resolve.outputs.version }}"
+          [[ "$build_name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::iOS 需要三段式版本号，当前是 $build_name"; exit 1; }
+          flutter build ios --release --no-codesign --no-pub \
+            --build-name="$build_name" \
+            --dart-define=LAZER_COMMIT=${{ needs.resolve.outputs.sha }} \
+            --dart-define=LAZER_VERSION=${{ needs.resolve.outputs.version }}
+
+      - name: 校验 App 与扩展 bundle 元数据
+        run: python3 ci/verify-ios-bundle.py --app build/ios/iphoneos/Runner.app
+
+      - name: 打包未签名 IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d build/ios/iphoneos/Runner.app
+          mkdir -p dist/ios/Payload
+          ditto build/ios/iphoneos/Runner.app dist/ios/Payload/Runner.app
+          (cd dist/ios && zip -qry ../Lazer-iOS-aarch64.ipa Payload)
+          unzip -l dist/Lazer-iOS-aarch64.ipa | grep 'Payload/Runner.app/Info.plist'
+          # 以成品 IPA 为准再验一次，而不是只信任构建树。
+          python3 ci/verify-ios-bundle.py --ipa dist/Lazer-iOS-aarch64.ipa
+          python3 ci/verify-package-contents.py dist/Lazer-iOS-aarch64.ipa
+          (cd dist && shasum -a 256 Lazer-iOS-aarch64.ipa > Lazer-iOS-aarch64.ipa.sha256)
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Lazer-iOS-aarch64
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. Linux x86_64 / aarch64
+  # ---------------------------------------------------------------------------
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            flutter_target: linux-x64
+            bundle_arch: x64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            flutter_target: linux-arm64
+            bundle_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
+    steps:
+      - name: 拉取上游源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 安装 Linux 构建、GTK、音频与打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libwebkit2gtk-4.1-dev \
+            libmpv-dev libayatana-appindicator3-dev libgdk-pixbuf2.0-dev \
+            librsvg2-dev patchelf file desktop-file-utils fuse libfuse2 nasm \
+            libasound2-dev libpulse-dev \
+            xvfb dbus-x11 rpm
+
+      - name: 安装 Flutter（x86_64）
+        if: matrix.arch == 'x86_64'
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ needs.resolve.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: 自建 Flutter SDK（ARM64 runner）
+        if: matrix.arch == 'aarch64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter-arm64"
+          git clone --depth 1 --branch "${{ needs.resolve.outputs.flutter_version }}" \
+            https://github.com/flutter/flutter.git "$sdk"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "${{ needs.resolve.outputs.flutter_revision }}"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          "$sdk/bin/flutter" --version
+          "$sdk/bin/flutter" precache --linux
+
+      - run: flutter config --enable-linux-desktop
+      - run: flutter pub get --enforce-lockfile
+      - run: dart tool/patch_lua_dardo_plus.dart
+
+      - name: 构建 DSD 版 LGPL FFmpeg
+        env:
+          FFMPEG_BUILD_JOBS: '4'
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/lazer-ffmpeg"
+          bash ./native/lazer-audio/tools/build_dsd_ffmpeg.sh "$prefix"
+          echo "LAZER_FFMPEG_ROOT=$prefix" >> "$GITHUB_ENV"
+
+      - name: 预取 media_kit 的 mimalloc 归档
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="build/linux/${{ matrix.bundle_arch }}/release/mimalloc-2.1.2.tar.gz"
+          mkdir -p "$(dirname "$archive")"
+          urls=(
+            "https://codeload.github.com/microsoft/mimalloc/tar.gz/refs/tags/v2.1.2"
+            "https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.2.tar.gz"
+          )
+          downloaded=false
+          for url in "${urls[@]}"; do
+            echo "Fetching $url"
+            if curl --fail --location --silent --show-error \
+              --connect-timeout 20 \
+              --retry 8 --retry-all-errors --retry-delay 3 --retry-max-time 300 \
+              "$url" -o "$archive.part"; then
+              downloaded=true
+              break
+            fi
+            rm -f -- "$archive.part"
+          done
+          if [[ "$downloaded" != true ]]; then
+            echo "::error::Could not download the mimalloc archive from any endpoint"
+            exit 1
+          fi
+          expected=5179c8f5cf1237d2300e2d8559a7bc55
+          actual="$(md5sum "$archive.part" | awk '{print $1}')"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "mimalloc archive checksum mismatch: $actual" >&2
+            exit 1
+          fi
+          mv -- "$archive.part" "$archive"
+
+      - name: 构建 Linux Release
+        run: >-
+          flutter build linux --release --no-pub
+          --target-platform ${{ matrix.flutter_target }}
+          --dart-define=LAZER_COMMIT=${{ needs.resolve.outputs.sha }}
+          --dart-define=LAZER_VERSION=${{ needs.resolve.outputs.version }}
+
+      - name: 把原生音频与 FFmpeg 注入 bundle
+        run: |
+          set -euo pipefail
+          dart run tool/build_native_audio.dart --ffmpeg-root "$LAZER_FFMPEG_ROOT"
+          bundle="build/linux/${{ matrix.bundle_arch }}/release/bundle"
+          cp build/native-audio/*.so* "$bundle/lib/"
+          for name in liblazer-audio.so liblazer-audio-bridge.so liblazer-output-samples.so; do
+            test -f "$bundle/lib/$name" || { echo "::error::$name is missing from the bundle"; exit 1; }
+          done
+          for component in avcodec avformat avutil swresample; do
+            compgen -G "$bundle/lib/lib${component}*.so*" > /dev/null \
+              || { echo "::error::the bundle has no $component runtime library"; exit 1; }
+          done
+
+      - name: 打包 AppImage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash ci/package-appimage.sh ${{ matrix.arch }}
+
+      - name: 从同一个 bundle 打包 deb / rpm
+        run: bash ci/package-linux-packages.sh ${{ matrix.arch }}
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Lazer-Linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 6. Android universal
+  # ---------------------------------------------------------------------------
+  android:
+    name: Android universal
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # 可选。配置了就用发布密钥签名；没配置则退化为 debug 签名。
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - name: 拉取上游源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 安装 Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ needs.resolve.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get --enforce-lockfile
+      - run: dart tool/patch_lua_dardo_plus.dart
+
+      - name: 构建 Android 原生音频引擎
+        env:
+          FFMPEG_BUILD_JOBS: '4'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config nasm
+          "${ANDROID_HOME:?ANDROID_HOME is not set}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          bash ci/build-android-audio.sh
+
+      - name: 注入发布签名（配置了 secrets 时）
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" || -z "${ANDROID_KEYSTORE_PASSWORD:-}" || -z "${ANDROID_KEY_ALIAS:-}" ]]; then
+            echo "::warning::未配置 Android 签名 secrets，本次 APK 使用 debug 签名，无法覆盖安装上游正式版。"
+            exit 0
+          fi
+          install -d android/app
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \r\n' | base64 --decode > android/app/upload-keystore.jks
+          cat > android/key.properties <<EOF
+          storeFile=upload-keystore.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}
+          EOF
+          printf 'SIGNED_RELEASE=true\n' >> "$GITHUB_ENV"
+
+      - name: 构建 release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ORG_GRADLE_PROJECT_lazerRequireNativeAudio=true
+          flutter build apk --release --no-pub --target-platform android-arm,android-arm64 \
+            --dart-define=LAZER_COMMIT=${{ needs.resolve.outputs.sha }} \
+            --dart-define=LAZER_VERSION=${{ needs.resolve.outputs.version }}
+
+      - name: 校验 APK 内含原生音频引擎
+        run: python3 ci/verify-android-audio.py --apk build/app/outputs/flutter-apk/app-release.apk
+
+      - name: 整理产物
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/Lazer-Android-universal.apk
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Lazer-Android-universal
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 7. 发布：整理产物 → Release → 提交构建记录
+  # ---------------------------------------------------------------------------
+  publish:
+    name: 发布 Release 并记录构建
+    needs: [resolve, windows, macos, ios, linux, android]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 检出本仓库（用于写构建记录）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: self
+
+      - name: 汇总构建结果
+        id: outcome
+        shell: bash
+        run: |
+          set -euo pipefail
+          all_success=true
+          failed=""
+          for pair in \
+            "windows:${{ needs.windows.result }}" \
+            "macos:${{ needs.macos.result }}" \
+            "ios:${{ needs.ios.result }}" \
+            "linux:${{ needs.linux.result }}" \
+            "android:${{ needs.android.result }}"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            if [ "$result" != "success" ]; then
+              all_success=false
+              failed="$failed $name"
+            fi
+          done
+          echo "all_success=$all_success" >> "$GITHUB_OUTPUT"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 构建结果"
+            echo ""
+            echo "- 全部成功：\`$all_success\`"
+            if [ -n "$failed" ]; then
+              echo "- 未成功平台：\`$failed\`"
+              echo "- 按规则不创建 Release，上一次成功版本保持不变。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 下载本轮构建产物
+        if: steps.outcome.outputs.all_success == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: Lazer-*
+          path: self/release-assets
+          merge-multiple: true
+
+      - name: 统一命名并生成校验和
+        if: steps.outcome.outputs.all_success == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd self
+          version="${{ needs.resolve.outputs.version }}"
+          mkdir -p staged
+          shopt -s nullglob
+          found=0
+          for file in release-assets/*; do
+            [[ -f "$file" ]] || continue
+            name="$(basename "$file")"
+            case "$name" in
+              *.sha256) continue ;;
+              Lazer-*) new="Lazer-${version}-${name#Lazer-}" ;;
+              *) new="Lazer-${version}-${name}" ;;
+            esac
+            cp "$file" "staged/$new"
+            found=1
+          done
+          test "$found" = 1
+          (cd staged && sha256sum * > SHA256SUMS.txt)
+          ls -lh staged
+
+      - name: 生成发布说明
+        if: steps.outcome.outputs.all_success == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd self
+          {
+            echo "由 [houmu05/Lazer](https://github.com/$GITHUB_REPOSITORY) 的 GitHub Actions 从上游自动构建。"
+            echo ""
+            echo "- 上游仓库：[\`$UPSTREAM_REPO\`](https://github.com/$UPSTREAM_REPO)"
+            echo "- 上游引用：\`${{ needs.resolve.outputs.ref }}\`"
+            echo "- 上游提交：[\`${{ needs.resolve.outputs.short_sha }}\`](https://github.com/$UPSTREAM_REPO/commit/${{ needs.resolve.outputs.sha }})"
+            echo "- 上游版本：\`${{ needs.resolve.outputs.version }}\`"
+            echo "- 构建时间：$(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "- 目标平台：Windows x86_64 / macOS aarch64 / iOS aarch64 / Linux x86_64 · aarch64 / Android universal"
+            echo "- 工作流运行：[$GITHUB_RUN_ID](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo ""
+            echo "## 产物"
+            echo ""
+            echo "| 文件 | 说明 |"
+            echo "| --- | --- |"
+            for f in staged/*; do
+              base="$(basename "$f")"
+              case "$base" in
+                *SHA256SUMS.txt) continue ;;
+                *Windows*Setup*) desc="Windows 安装程序（Inno Setup）" ;;
+                *Windows*) desc="Windows x86_64 免安装压缩包" ;;
+                *macOS*) desc="macOS Apple Silicon（ad-hoc 签名）" ;;
+                *Linux*x86_64*) desc="Linux x86_64" ;;
+                *Linux*aarch64*) desc="Linux ARM64" ;;
+                *Android*) desc="Android 通用 APK" ;;
+                *iOS*) desc="iOS 未签名 IPA（需自行签名）" ;;
+                *) desc="产物" ;;
+              esac
+              echo "| \`$base\` | $desc |"
+            done
+            echo ""
+            echo "Windows 解压整个 ZIP 后运行 EXE；Linux AppImage 需要 \`chmod +x\`；macOS 为 ad-hoc 签名；Android 为通用 APK。"
+            echo ""
+            echo "构建环境与上游 \`build.yml\` 一致：Flutter \`${{ needs.resolve.outputs.flutter_version }}\`，原生音频引擎与 FFmpeg 已打进各平台产物。"
+            echo ""
+            echo "> 本 Release 由**完整成功**的构建创建；失败或部分成功的构建不会发布，也不会覆盖已有版本。"
+          } > notes.md
+
+      - name: 创建或更新 Release
+        if: steps.outcome.outputs.all_success == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd self
+          tag="${{ needs.resolve.outputs.tag }}"
+          title="Lazer ${{ needs.resolve.outputs.version }} (upstream ${{ needs.resolve.outputs.short_sha }})"
+
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" staged/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "$title" --notes-file notes.md -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" staged/* \
+              --title "$title" \
+              --notes-file notes.md \
+              --target "$GITHUB_SHA" \
+              -R "$GITHUB_REPOSITORY"
+          fi
+
+      - name: 写入构建记录
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd self
+          mkdir -p builds
+
+          status_json="$(jq -n \
+            --arg windows "${{ needs.windows.result }}" \
+            --arg macos "${{ needs.macos.result }}" \
+            --arg ios "${{ needs.ios.result }}" \
+            --arg linux "${{ needs.linux.result }}" \
+            --arg android "${{ needs.android.result }}" \
+            '{windows:$windows, macos:$macos, ios:$ios, linux:$linux, android:$android}')"
+
+          if [ "${{ steps.outcome.outputs.all_success }}" = "true" ]; then
+            artifacts_json="$(cd staged && for f in *; do
+              [ -f "$f" ] || continue
+              if [ "$f" = "SHA256SUMS.txt" ]; then continue; fi
+              platform="unknown"; arch="unknown"; kind="file"
+              case "$f" in
+                *Windows*Setup*)  platform="windows"; arch="x86_64";    kind="installer" ;;
+                *Windows*)        platform="windows"; arch="x86_64";    kind="portable" ;;
+                *macOS*)          platform="macos";   arch="aarch64";   kind="app" ;;
+                *Linux*x86_64*)   platform="linux";   arch="x86_64";    kind="package" ;;
+                *Linux*aarch64*)  platform="linux";   arch="aarch64";   kind="package" ;;
+                *Android*)        platform="android"; arch="universal"; kind="apk" ;;
+                *iOS*)            platform="ios";     arch="aarch64";   kind="ipa" ;;
+              esac
+              jq -n --arg name "$f" --argjson size "$(stat -c%s "$f")" \
+                --arg platform "$platform" --arg arch "$arch" --arg kind "$kind" \
+                '{name:$name, platform:$platform, arch:$arch, kind:$kind, size_bytes:$size}'
+            done | jq -s '.')"
+            jq -n \
+              --arg repo "$UPSTREAM_REPO" \
+              --arg ref "${{ needs.resolve.outputs.ref }}" \
+              --arg sha "${{ needs.resolve.outputs.sha }}" \
+              --arg version "${{ needs.resolve.outputs.version }}" \
+              --arg built_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+              --arg tag "${{ needs.resolve.outputs.tag }}" \
+              --arg release_url "https://github.com/$GITHUB_REPOSITORY/releases/tag/${{ needs.resolve.outputs.tag }}" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg run_url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --argjson status "$status_json" \
+              --argjson artifacts "$artifacts_json" \
+              '{
+                upstream: {repo:$repo, ref:$ref, sha:$sha, version:$version},
+                built_at: $built_at,
+                all_success: true,
+                status: $status,
+                release: {tag:$tag, url:$release_url},
+                workflow_run: {id:$run_id, url:$run_url},
+                artifacts: $artifacts
+              }' > builds/latest.json
+            jq -c . builds/latest.json >> builds/history.jsonl
+          else
+            jq -n \
+              --arg repo "$UPSTREAM_REPO" \
+              --arg ref "${{ needs.resolve.outputs.ref }}" \
+              --arg sha "${{ needs.resolve.outputs.sha }}" \
+              --arg version "${{ needs.resolve.outputs.version }}" \
+              --arg attempted_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg run_url "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --argjson status "$status_json" \
+              '{
+                upstream: {repo:$repo, ref:$ref, sha:$sha, version:$version},
+                attempted_at: $attempted_at,
+                all_success: false,
+                status: $status,
+                release: null,
+                workflow_run: {id:$run_id, url:$run_url}
+              }' >> builds/history.jsonl
+            echo "::warning::构建未全部成功：不创建 Release，不更新 latest.json，下一次会重试。"
+          fi
+
+          echo "--- builds/latest.json ---"
+          cat builds/latest.json 2>/dev/null || true
+          echo "--- builds/history.jsonl（最后一条）---"
+          tail -n1 builds/history.jsonl
+
+      - name: 提交构建记录
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd self
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add builds/latest.json builds/history.jsonl
+          if git diff --cached --quiet; then
+            echo "构建记录没有变化"
+            exit 0
+          fi
+          git commit -m "chore: 记录上游构建 ${{ needs.resolve.outputs.version }} (${{ needs.resolve.outputs.short_sha }})"
+          # 分支保护可能拒绝 push；记录写入失败不应把整个构建判为失败。
+          if ! git push; then
+            echo "::warning::构建记录推送失败（可能是分支保护），产物与 Release 不受影响。"
+          fi
