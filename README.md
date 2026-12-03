@@ -2,6 +2,9 @@
 
 把 [Sunrise-codes/Lazer](https://github.com/Sunrise-codes/Lazer) 的最新源码交给 GitHub Actions 编译，产物发布到本仓库 [houmu05/Lazer](https://github.com/houmu05/Lazer) 的 Releases。
 
+# 为什么有这个项目
+
+因为上游[Sunrise-codes/Lazer](https://github.com/Sunrise-codes/Lazer)没有发布任何发行版，为了便于用户使用，便有了此项目
 
 ## 它会做什么
 
