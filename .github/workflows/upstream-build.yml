@@ -632,6 +632,8 @@ jobs:
 
       - name: 整理产物
         run: |
+          # build-android-audio.sh 会把 relink 中间包写进 dist，先清掉，只发布 APK。
+          rm -rf dist
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-release.apk dist/Lazer-Android-universal.apk
 
