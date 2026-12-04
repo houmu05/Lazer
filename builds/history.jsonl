@@ -1,1 +1,23 @@
 {"upstream":{"repo":"Sunrise-codes/Lazer","ref":"a832b4801b9bbe541579e903a30ac336adcfa1c4","sha":"a832b4801b9bbe541579e903a30ac336adcfa1c4","version":"2.1.300"},"built_at":"2026-12-03T07:03:05Z","all_success":true,"status":{"windows":"success","macos":"success","ios":"success","linux":"success","android":"success"},"release":{"tag":"upstream-2.1.300-a832b48","url":"https://github.com/houmu05/Lazer/releases/tag/upstream-2.1.300-a832b48"},"workflow_run":{"id":"47052483950","url":"https://github.com/houmu05/Lazer/actions/runs/47052483950"},"artifacts":[{"name":"Lazer-2.1.300-Android-Audio-Relink-arm64-v8a.tar.gz","platform":"android","arch":"universal","kind":"apk","size_bytes":3692539},{"name":"Lazer-2.1.300-Android-Audio-Relink-armeabi-v7a.tar.gz","platform":"android","arch":"universal","kind":"apk","size_bytes":3565099},{"name":"Lazer-2.1.300-Android-universal.apk","platform":"android","arch":"universal","kind":"apk","size_bytes":103180220},{"name":"Lazer-2.1.300-Linux-aarch64.AppImage","platform":"linux","arch":"aarch64","kind":"package","size_bytes":182274568},{"name":"Lazer-2.1.300-Linux-aarch64.deb","platform":"linux","arch":"aarch64","kind":"package","size_bytes":43958252},{"name":"Lazer-2.1.300-Linux-aarch64.rpm","platform":"linux","arch":"aarch64","kind":"package","size_bytes":47633437},{"name":"Lazer-2.1.300-Linux-x86_64.AppImage","platform":"linux","arch":"x86_64","kind":"package","size_bytes":188557816},{"name":"Lazer-2.1.300-Linux-x86_64.deb","platform":"linux","arch":"x86_64","kind":"package","size_bytes":45503904},{"name":"Lazer-2.1.300-Linux-x86_64.rpm","platform":"linux","arch":"x86_64","kind":"package","size_bytes":49231593},{"name":"Lazer-2.1.300-Windows-x86_64-Setup.exe","platform":"windows","arch":"x86_64","kind":"installer","size_bytes":53695375},{"name":"Lazer-2.1.300-Windows-x86_64.zip","platform":"windows","arch":"x86_64","kind":"portable","size_bytes":66103993},{"name":"Lazer-2.1.300-iOS-aarch64.ipa","platform":"ios","arch":"aarch64","kind":"ipa","size_bytes":54623152},{"name":"Lazer-2.1.300-macOS-aarch64.zip","platform":"macos","arch":"aarch64","kind":"app","size_bytes":69230337}]}
+{
+  "upstream": {
+    "repo": "Sunrise-codes/Lazer",
+    "ref": "43fe588fefcff43e10d14fde45b184360c9dd05b",
+    "sha": "43fe588fefcff43e10d14fde45b184360c9dd05b",
+    "version": "2.1.300"
+  },
+  "attempted_at": "2026-12-04T09:21:42Z",
+  "all_success": false,
+  "status": {
+    "windows": "success",
+    "macos": "abandoned",
+    "ios": "abandoned",
+    "linux": "success",
+    "android": "success"
+  },
+  "release": null,
+  "workflow_run": {
+    "id": "47303423252",
+    "url": "https://github.com/houmu05/Lazer/actions/runs/47303423252"
+  }
+}
