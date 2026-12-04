@@ -17,13 +17,17 @@
         ├── 这个 commit 已经成功构建过 ──► 跳过
         │
         ▼
-Windows / macOS / iOS / Linux(x64+arm64) / Android 并行构建
+Windows / Linux(x64+arm64) / Android 并行构建
         │
-        ├── 任一平台失败 ──► 不创建 Release，不覆盖上一次成功版本
-        │                    只把失败写入 builds/history.jsonl
+        ├── 主平台任一失败 ──► 不创建 Release，不覆盖上一次成功版本
+        │                      只把失败写入 builds/history.jsonl
         ▼
-全部成功 ──► 创建/更新 Release（tag = upstream-<版本>-<短SHA>）
-             并提交 builds/latest.json + builds/history.jsonl
+主平台全部成功 ──► 创建 Release（tag = upstream-<版本>-<短SHA>）
+                   提交 builds/latest.json + builds/history.jsonl
+        │
+        ▼
+macOS / iOS 独立构建 ──► 成功则补传产物到同一个 Release
+                        失败不影响主发布
 ```
 
 ### 行为规则
@@ -33,7 +37,9 @@ Windows / macOS / iOS / Linux(x64+arm64) / Android 并行构建
 | 上游有新 Commit | 自动构建 |
 | 上游没有变化 | 跳过，不重复发布 |
 | 手动触发 | 可指定上游分支 / tag / Commit，可强制重建 |
-| 构建失败 | 不创建 Release，上一次成功版本原样保留 |
+| 主平台失败 | 不创建 Release，上一次成功版本原样保留 |
+| macOS / iOS 失败 | 不影响主发布，不会创建空白 Release |
+| macOS / iOS 成功 | 产物补传到同一个 Release |
 | 构建成功 | Release 标识为 `upstream-<上游版本>-<短SHA>` |
 | Release 内容 | 上游 Commit、构建时间、目标平台、产物清单 |
 
@@ -42,13 +48,15 @@ Windows / macOS / iOS / Linux(x64+arm64) / Android 并行构建
 | 平台 | 文件 |
 | --- | --- |
 | Windows x86_64 | `Lazer-<版本>-Windows-x86_64-Setup.exe`（安装程序）、`Lazer-<版本>-Windows-x86_64.zip`（免安装） |
-| macOS aarch64 | `Lazer-<版本>-macOS-aarch64.zip` |
-| iOS aarch64 | `Lazer-<版本>-iOS-aarch64.ipa`（未签名，需自行签名） |
+| macOS aarch64 | `Lazer-<版本>-macOS-aarch64.zip`（独立构建，成功后补传） |
+| iOS aarch64 | `Lazer-<版本>-iOS-aarch64.ipa`（未签名，需自行签名；独立构建，成功后补传） |
 | Linux x86_64 | `Lazer-<版本>-Linux-x86_64.AppImage` / `.deb` / `.rpm` |
 | Linux aarch64 | `Lazer-<版本>-Linux-aarch64.AppImage` / `.deb` / `.rpm` |
 | Android | `Lazer-<版本>-Android-universal.apk` |
 
 每个 Release 附带 `SHA256SUMS.txt`。
+
+> macOS / iOS 使用 GitHub 的 macOS arm64 runner，容量紧张时可能排队很久或直接失败。它们不阻塞主发布：成功后把产物补传到同一个 Release，失败则保持主平台产物不变，不影响 Windows / Linux / Android 的下载。
 
 ## 快速开始
 
